@@ -1,0 +1,575 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>CFG Parse Tree Generator — Leftmost & Rightmost</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    :root{
+      --bg:#f5f6fa; --panel:#ffffff; --accent:#2d89ef; --muted:#7f8c8d;
+      --success:#27ae60; --danger:#e74c3c; --violet:#8e44ad;
+    }
+    body{margin:0;font-family:Segoe UI, Arial, sans-serif;background:var(--bg);color:#222}
+    header{background:#2f3e4f;color:#fff;padding:14px 20px}
+    header h1{margin:0;font-size:20px}
+    .container{display:flex;gap:16px;padding:18px}
+    .left{width:380px;background:var(--panel);border:1px solid #e6e9ee;padding:12px;box-sizing:border-box}
+    .right{flex:1;background:var(--panel);border:1px solid #e6e9ee;padding:12px;box-sizing:border-box;display:flex;flex-direction:column;height:78vh}
+    label{display:block;margin-top:8px;font-weight:600;color:#34495e}
+    textarea,input{width:100%;box-sizing:border-box;font-family:Consolas,monospace;padding:8px;border:1px solid #d8dbe0;border-radius:4px}
+    textarea{height:150px;resize:vertical}
+    .btn{display:inline-block;padding:8px 10px;margin-top:8px;border:none;border-radius:6px;color:#fff;cursor:pointer;font-weight:700}
+    .btn-primary{background:var(--accent)}
+    .btn-left{background:var(--success)}
+    .btn-right{background:var(--violet)}
+    .btn-clear{background:var(--danger)}
+    .samples{margin-top:10px;display:flex;gap:6px;flex-wrap:wrap}
+    .samples button{background:#95a5a6;padding:6px;border-radius:6px}
+    .status{margin-top:10px;padding:8px;background:#ecf0f1;border-radius:6px;color:#2c3e50}
+    .viz{flex:1;padding:8px;background:#fff;border:1px solid #e6e9ee;margin-bottom:10px;overflow:auto}
+    #treeSvg{width:100%;height:100%}
+    .sidebar{display:flex;gap:8px}
+    .panel{flex:1;display:flex;flex-direction:column;gap:6px}
+    .panel .box{background:#fafafa;border:1px solid #eee;padding:8px;height:180px;overflow:auto;font-family:Consolas,monospace}
+    footer{padding:8px;text-align:right;color:#888;font-size:13px}
+    .legend{font-size:13px;color:var(--muted);margin-top:6px}
+    .small{font-size:13px;color:#444}
+  </style>
+</head>
+<body>
+  <header><h1>CFG Parse Tree Generator — Leftmost & Rightmost Derivations</h1></header>
+
+  <div class="container">
+    <div class="left">
+      <label>Grammar (one rule per line)<span class="small"> — use: A -> B C | 'a' | ε</span></label>
+      <textarea id="grammarInput"></textarea>
+
+      <label>Input string (tokens auto-separated)</label>
+      <input id="inputStr" type="text" />
+
+      <div style="margin-top:10px">
+        <button class="btn btn-primary" id="btnParse">Standard Parse Tree</button>
+        <button class="btn btn-left" id="btnLeft">Leftmost Derivation</button>
+        <button class="btn btn-right" id="btnRight">Rightmost Derivation</button>
+        <button class="btn btn-clear" id="btnClear">Clear</button>
+      </div>
+
+      <div class="samples">
+        <button id="sample1">Sample 1: Expression</button>
+        <button id="sample2">Sample 2: Arithmetic</button>
+        <button id="sample3">Sample 3: Epsilon</button>
+      </div>
+
+      <div class="status" id="status">Status: Ready</div>
+      <div class="legend">
+        Terminals can be quoted (e.g. '(', ')') or bare (id, num). Use ε or epsilon or leave RHS empty for epsilon.
+      </div>
+    </div>
+
+    <div class="right">
+      <div class="viz" id="viz">
+        <svg id="treeSvg"></svg>
+      </div>
+
+      <div class="sidebar">
+        <div class="panel">
+          <label>Productions used</label>
+          <div class="box" id="productionsBox">(productions will appear here)</div>
+        </div>
+        <div class="panel">
+          <label>Sentential Forms (steps)</label>
+          <div class="box" id="stepsBox">(derivation steps will appear here)</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <footer>VTU CFG Parse Tree Generator — HTML / CSS / JS</footer>
+
+  <!-- D3.js from CDN -->
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <script>
+  /********************************************************************
+   * CFG Parser + Earley-style chart + tree extraction + derivations
+   * - Grammar format: LHS -> RHS1 | RHS2
+   * - Terminal detection: tokens wrapped in single quotes OR tokens that are not uppercase-named
+   * - Supports ε (epsilon)
+   * - Tokenizer: greedy longest-match on terminal set, else letters/digits sequence, else single char
+   ********************************************************************/
+
+  // Utilities
+  function $(id){ return document.getElementById(id); }
+  function logStatus(s){ $('status').innerText = 'Status: ' + s; }
+
+  // Sample grammars (from your document)
+  const SAMPLE1_G = `E -> E + T
+E -> T
+T -> T * F
+T -> F
+F -> '(' E ')'
+F -> id`;
+  const SAMPLE2_G = `E -> E + T
+E -> E - T
+E -> T
+T -> T * F
+T -> F - T
+T -> F
+F -> '(' E ')'
+F -> num
+F -> id`;
+  const SAMPLE3_G = `S -> A b B
+A -> a A
+A -> ε
+B -> a B
+B -> b B
+B -> ε`;
+
+  // Populate default sample
+  $('grammarInput').value = SAMPLE1_G;
+  $('inputStr').value = 'id+id*id';
+
+  // --- Grammar parsing and normalization ---
+  function parseGrammar(text){
+    // returns object: {rules: Map(lhs -> [rhs arrays]), nonterminals:Set, terminals:Set, start: lhs}
+    const lines = text.split('\n').map(l=>l.trim()).filter(l=>l && l.indexOf('->')>=0);
+    const rules = new Map();
+    const nonterminals = new Set();
+    const terminals = new Set();
+    let start = null;
+    for(const ln of lines){
+      const parts = ln.split('->');
+      if(parts.length < 2) continue;
+      const lhs = parts[0].trim();
+      if(!start) start = lhs;
+      nonterminals.add(lhs);
+      const rhsRaw = parts.slice(1).join('->').trim(); // in case ->
+      // split alternatives by unescaped |
+      const alts = rhsRaw.split('|').map(s=>s.trim());
+      for(const alt of alts){
+        // handle epsilon
+        if(alt === '' || alt === 'ε' || alt.toLowerCase() === 'epsilon'){
+          addRule(rules, lhs, []); continue;
+        }
+        // tokenize RHS preserving quoted tokens and punctuation
+        const toks = [];
+        // regex: match 'quoted' or sequences of word chars or single nonspace char
+        const re = /'[^']*'|"[^"]*"|\w+|[^\s\w]/g;
+        let m;
+        while((m = re.exec(alt)) !== null){
+          let tk = m[0];
+          if((tk.startsWith("'") && tk.endsWith("'")) || (tk.startsWith('"') && tk.endsWith('"'))){
+            tk = tk.slice(1,-1);
+            terminals.add(tk);
+            toks.push({type:'T', val:tk});
+          } else {
+            // decide whether nonterminal or terminal: convention is Uppercase -> nonterminal
+            if(/^[A-Z][A-Za-z0-9_]*$/.test(tk)){
+              nonterminals.add(tk);
+              toks.push({type:'N', val:tk});
+            } else {
+              terminals.add(tk);
+              toks.push({type:'T', val:tk});
+            }
+          }
+        }
+        // convert toks to array of symbol strings, uppercase nonterminals remain as is
+        const rhsArray = toks.map(x=> x.type==='N' ? {nt:x.val} : {t:x.val});
+        addRule(rules, lhs, rhsArray);
+      }
+    }
+    return {rules, nonterminals, terminals, start};
+  }
+  function addRule(rulesMap, lhs, rhsArray){
+    if(!rulesMap.has(lhs)) rulesMap.set(lhs, []);
+    rulesMap.get(lhs).push(rhsArray);
+  }
+
+  // --- Tokenizer (greedy longest terminal match) ---
+  function buildTokenizer(terminals){
+    // terminals: Set of terminal strings
+    const terms = Array.from(terminals).sort((a,b)=>b.length - a.length);
+    return function(inline){
+      const tokens = [];
+      let i=0;
+      while(i < inline.length){
+        if(/\s/.test(inline[i])) { i++; continue; }
+        let matched = false;
+        for(const t of terms){
+          if(inline.substr(i, t.length) === t){
+            tokens.push(t);
+            i += t.length; matched = true; break;
+          }
+        }
+        if(matched) continue;
+        // multi-letter identifier/number
+        const m = inline.substring(i).match(/^[A-Za-z0-9_]+/);
+        if(m){
+          tokens.push(m[0]); i += m[0].length; continue;
+        }
+        // single char token
+        tokens.push(inline[i]); i++;
+      }
+      return tokens;
+    };
+  }
+
+  // --- Earley parser (with parse-tree backpointers) ---
+  // State: {lhs, rhs: [symbols], dot, start, end, refs: array} where symbols are {nt: name} or {t: name}
+  function makeState(lhs, rhs, dot, start, end, refs){
+    return {lhs, rhs, dot, start, end, refs: refs || []};
+  }
+  function stateKey(s){
+    return `${s.lhs}->${s.rhs.map(x => x.nt?('N:'+x.nt):('T:'+x.t)).join(' ')}@${s.dot},${s.start}`;
+  }
+
+  function earleyParse(grammar, tokens){
+    // grammar: {rules Map, nonterminals Set, terminals Set, start}
+    // tokens: array of token strings
+    const N = tokens.length;
+    const chart = Array.from({length: N+1}, ()=> new Map()); // each chart[k] is map: key -> state
+    const enqueue = (k, st) => {
+      const key = stateKey(st);
+      if(!chart[k].has(key)){
+        chart[k].set(key, st);
+        queue[k].push(st);
+      }
+    };
+    const queue = Array.from({length:N+1}, ()=>[]);
+    // initialize with start rule: create augmented start S' -> start
+    const S0 = "__S0__";
+    const startRules = grammar.rules.get(grammar.start) || [];
+    // add S0 -> start
+    enqueue(0, makeState(S0, [{nt: grammar.start}], 0, 0, 0, []));
+    grammar.rules.set(S0, [[{nt: grammar.start}]]);
+    grammar.nonterminals.add(S0);
+
+    // Process chart
+    for(let k=0;k<=N;k++){
+      while(queue[k].length){
+        const s = queue[k].shift();
+        // If dot not at end
+        if(s.dot < s.rhs.length){
+          const symbol = s.rhs[s.dot];
+          if(symbol.nt){
+            // Predictor: for each production of that nonterminal, add state with dot=0 starting at k
+            const prods = grammar.rules.get(symbol.nt) || [];
+            for(const rhs of prods){
+              const newSt = makeState(symbol.nt, rhs, 0, k, k, []);
+              enqueue(k, newSt);
+            }
+            // Completer for nullable productions will occur when epsilon prods exist and complete immediately
+          } else { // terminal
+            // Scanner: if input token at k matches terminal, add state in chart[k+1] with dot advanced
+            if(k < N && tokens[k] === symbol.t){
+              const newSt = makeState(s.lhs, s.rhs, s.dot+1, s.start, k+1, s.refs.slice());
+              enqueue(k+1, newSt);
+            }
+          }
+        } else {
+          // Completer: find states in chart[s.start] that expect s.lhs and advance them
+          const origin = chart[s.start];
+          for(const [key, st] of origin){
+            if(st.dot < st.rhs.length && st.rhs[st.dot].nt === s.lhs){
+              // create combined refs: for internal nodes, we will store children refs for tree building
+              // For terminals we store string; For nonterminals we store node references (object)
+              // We'll build parse trees using these refs after completing full parse.
+              // Here, store refs placeholder: copy st.refs and append pointer to completed state s
+              const newRefs = st.refs.slice();
+              newRefs.push(s);
+              const advanced = makeState(st.lhs, st.rhs, st.dot+1, st.start, k, newRefs);
+              enqueue(k, advanced);
+            }
+          }
+        }
+      }
+    }
+
+    // Find completed S0 state in chart[N] (S0 -> start . , 0)
+    const finalKeyPrefix = `${S0}->`;
+    const finalStates = [];
+    for(const [key, st] of chart[N]){
+      if(st.lhs === S0 && st.dot === st.rhs.length && st.start === 0){
+        finalStates.push(st);
+      }
+    }
+    if(finalStates.length === 0) return {success:false, chart};
+    // pick first final state
+    const finalState = finalStates[0];
+    // now build a parse tree from finalState recursively
+    const treeRoot = buildTreeFromState(finalState, grammar, tokens);
+    return {success:true, tree: treeRoot, chart, finalState};
+  }
+
+  // Build parse tree node from a completed state
+  // Node structure: {type:'NT'|'T', name: string, children: []}
+  function buildTreeFromState(state, grammar, tokens){
+    // state.rhs is array of symbols and state.refs contains for each symbol either:
+    //  - for terminal symbols: there should be a matching scanned state (dot advanced)
+    //  - for nonterminals: state.refs[i] is the completed state for that child
+    // However, in the above Earley we attached completed child states into refs only for nt; scanner created states with same refs as parent.
+    // We'll reconstruct by matching RHS items sequentially using the refs list.
+    const node = {type:'NT', name: state.lhs, children: []};
+    // If production is epsilon (empty rhs)
+    if(state.rhs.length === 0) {
+      node.children.push({type:'ε', name:'ε'});
+      return node;
+    }
+
+    // We need to iterate through rhs and pick child nodes by consuming refs and, for terminals, creating leaf nodes.
+    let refIndex = 0;
+    for(const sym of state.rhs){
+      if(sym.nt){
+        // find corresponding completed child state in state.refs (they were put there by completer)
+        // In complex ambiguous grammars refs might not directly map 1:1, but for our constructed states it's done sequentially.
+        const childCompleted = state.refs[refIndex];
+        refIndex++;
+        // childCompleted may represent a completed NT or a chain; recursively build
+        const childNode = buildTreeFromState(childCompleted, grammar, tokens);
+        node.children.push(childNode);
+      } else {
+        // terminal symbol: create leaf with that token. Note: we may not have explicit scanner state in refs, so use terminal string
+        node.children.push({type:'T', name: sym.t});
+      }
+    }
+    return node;
+  }
+
+  // Extract productions from built parse tree (in preorder -> leftmost)
+  function productionsFromTree(tree){
+    // returns array of productions in format {lhs: 'A', rhs: ['B','x','C'...] }
+    const prods = [];
+    function traverse(t){
+      if(!t) return;
+      if(t.type === 'NT'){
+        // collect rhs symbols as strings (NT names or terminals). For epsilon child, rhs empty.
+        if(t.children.length === 1 && t.children[0].type === 'ε'){
+          prods.push({lhs: t.name, rhs: []});
+        } else {
+          const rhs = t.children.map(ch => (ch.type === 'NT' ? ch.name : (ch.type==='T'?ch.name: (ch.type==='ε'?'ε':ch.name))));
+          prods.push({lhs: t.name, rhs});
+          // traverse children left-to-right
+          t.children.forEach(ch => traverse(ch));
+        }
+      }
+    }
+    traverse(tree);
+    return prods;
+  }
+
+  // Build sentential forms from a productions list (leftmost or rightmost)
+  function sententialFormsFromProductions(prods, startSymbol, order='leftmost'){
+    // prods is an array from productionsFromTree (preorder)
+    // For leftmost: apply prods in given order replacing leftmost occurrence of LHS
+    // For rightmost: apply prods in reverse order replacing rightmost occurrence
+    let sent = [startSymbol];
+    const steps = [sent.join(' ')];
+    const seq = (order==='leftmost') ? prods : prods.slice().reverse();
+    const applySide = (order==='leftmost') ? 'left' : 'right';
+    for(const p of seq){
+      const lhs = p.lhs;
+      const rhsSymbols = p.rhs.length===0 ? [] : p.rhs.slice();
+      if(applySide === 'left'){
+        let replaced=false;
+        for(let i=0;i<sent.length;i++){
+          if(sent[i] === lhs){
+            sent = sent.slice(0,i).concat(rhsSymbols, sent.slice(i+1));
+            replaced=true; break;
+          }
+        }
+        if(!replaced){
+          // fallback: exact match not found (attempt to match token string)
+          for(let i=0;i<sent.length;i++){
+            if(sent[i] === lhs){
+              sent = sent.slice(0,i).concat(rhsSymbols, sent.slice(i+1));
+              replaced=true; break;
+            }
+          }
+        }
+      } else {
+        // rightmost
+        let replaced=false;
+        for(let i=sent.length-1;i>=0;i--){
+          if(sent[i] === lhs){
+            sent = sent.slice(0,i).concat(rhsSymbols, sent.slice(i+1));
+            replaced=true; break;
+          }
+        }
+        if(!replaced){
+          for(let i=sent.length-1;i>=0;i--){
+            if(sent[i] === lhs){
+              sent = sent.slice(0,i).concat(rhsSymbols, sent.slice(i+1));
+              replaced=true; break;
+            }
+          }
+        }
+      }
+      steps.push(sent.length ? sent.join(' ') : 'ε (empty)');
+    }
+    return steps;
+  }
+
+  // --- Visualization using D3 ---
+  function renderTree(tree){
+    const svg = d3.select('#treeSvg');
+    svg.selectAll('*').remove();
+    const width = document.getElementById('viz').clientWidth;
+    const height = document.getElementById('viz').clientHeight;
+    svg.attr('viewBox', `0 0 ${Math.max(800,width)} ${Math.max(500,height)}`);
+
+    // convert our tree structure to d3 hierarchy
+    function toHierarchy(node){
+      if(!node) return null;
+      if(node.type === 'NT'){
+        return {name: node.name, children: node.children.map(toHierarchy)};
+      } else if(node.type === 'T'){
+        return {name: node.name};
+      } else if(node.type === 'ε'){
+        return {name: 'ε'};
+      } else {
+        return {name: node.name};
+      }
+    }
+    const root = d3.hierarchy(toHierarchy(tree));
+    const treeLayout = d3.tree().nodeSize([100,80]); // x spacing, y spacing
+    treeLayout(root);
+
+    // center tree
+    const nodes = root.descendants();
+    const minX = d3.min(nodes, d => d.x), maxX = d3.max(nodes, d => d.x);
+    const shift = (Math.max(800,width) - (minX + maxX))/2;
+
+    // links
+    svg.selectAll('line.link')
+      .data(root.links())
+      .enter()
+      .append('line')
+      .attr('class','link')
+      .attr('x1', d => d.source.x + shift)
+      .attr('y1', d => d.source.y + 40)
+      .attr('x2', d => d.target.x + shift)
+      .attr('y2', d => d.target.y + 40)
+      .attr('stroke','#999')
+      .attr('stroke-width',2);
+
+    // nodes
+    const g = svg.selectAll('g.node')
+      .data(nodes)
+      .enter()
+      .append('g')
+      .attr('transform', d => `translate(${d.x + shift},${d.y + 40})`);
+
+    g.append('circle')
+      .attr('r', 22)
+      .attr('fill', d => (d.children ? '#2d89ef' : '#f39c12'))
+      .attr('stroke','#2c3e50')
+      .attr('stroke-width',1.2);
+
+    g.append('text')
+      .text(d => d.data.name)
+      .attr('text-anchor','middle')
+      .attr('dy','0.35em')
+      .attr('fill','white')
+      .style('font-weight','700')
+      .style('font-size','12px');
+  }
+
+  // --- UI handlers ---
+  async function runParseAndShow(order){
+    // order: 'standard','leftmost','rightmost'
+    logStatus('Parsing...');
+    $('productionsBox').textContent = '(productions will appear here)';
+    $('stepsBox').textContent = '(derivation steps will appear here)';
+    d3.select('#treeSvg').selectAll('*').remove();
+
+    const gtext = $('grammarInput').value;
+    const inputLine = $('inputStr').value;
+
+    const grammar = parseGrammar(gtext);
+    if(!grammar.start){
+      alert('No valid grammar rules found. Use format: A -> B C | \'a\' | ε');
+      logStatus('No grammar');
+      return;
+    }
+    const tokenizer = buildTokenizer(grammar.terminals);
+    const tokens = tokenizer(inputLine);
+
+    logStatus('Tokenized: ' + tokens.join(' | '));
+
+    // run earley
+    const res = earleyParse(grammar, tokens);
+    if(!res.success){
+      logStatus('Parse failed');
+      alert('Parse failed: input cannot be parsed with the given grammar.');
+      return;
+    }
+    logStatus('Parse succeeded — building tree');
+
+    // res.tree is our parse tree root (with __S0__ as root maybe)
+    // If top augmented node is __S0__, drill down
+    let tree = res.tree;
+    if(tree.name === '__S0__' && tree.children && tree.children.length>0){
+      tree = tree.children[0]; // actual start symbol node
+    }
+
+    // render parse tree
+    renderTree(tree);
+
+    // extract productions in preorder (leftmost)
+    const prods = productionsFromTree(tree); // array {lhs,rhs}
+    // display productions pretty
+    const ptxt = prods.map(p => `${p.lhs} -> ${p.rhs.length ? p.rhs.join(' ') : 'ε'}`).join('\\n');
+    $('productionsBox').textContent = ptxt;
+
+    // compute sentential forms
+    const leftSteps = sententialFormsFromProductions(prods, grammar.start, 'leftmost');
+    const rightSteps = sententialFormsFromProductions(prods, grammar.start, 'rightmost');
+
+    if(order === 'standard'){
+      $('stepsBox').textContent = 'Leftmost derivation:\\n\\n' + leftSteps.join('\\n') + '\\n\\nRightmost derivation:\\n\\n' + rightSteps.join('\\n');
+    } else if(order === 'leftmost'){
+      $('stepsBox').textContent = leftSteps.join('\\n');
+    } else {
+      $('stepsBox').textContent = rightSteps.join('\\n');
+    }
+    logStatus('Done');
+  }
+
+  // Button hookups
+  $('btnParse').addEventListener('click', ()=> runParseAndShow('standard'));
+  $('btnLeft').addEventListener('click', ()=> runParseAndShow('leftmost'));
+  $('btnRight').addEventListener('click', ()=> runParseAndShow('rightmost'));
+  $('btnClear').addEventListener('click', ()=>{
+    $('grammarInput').value = '';
+    $('inputStr').value = '';
+    $('productionsBox').textContent = '';
+    $('stepsBox').textContent = '';
+    d3.select('#treeSvg').selectAll('*').remove();
+    logStatus('Cleared');
+  });
+
+  $('sample1').addEventListener('click', ()=>{
+    $('grammarInput').value = SAMPLE1_G;
+    $('inputStr').value = 'id+id*id';
+    logStatus('Sample 1 loaded');
+  });
+  $('sample2').addEventListener('click', ()=>{
+    $('grammarInput').value = SAMPLE2_G;
+    $('inputStr').value = 'id+id*id-id';
+    logStatus('Sample 2 loaded');
+  });
+  $('sample3').addEventListener('click', ()=>{
+    $('grammarInput').value = SAMPLE3_G;
+    $('inputStr').value = 'aaabab';
+    logStatus('Sample 3 loaded');
+  });
+
+  // Keep svg responsive on resize
+  window.addEventListener('resize', ()=> {
+    // if there is a rendered tree, re-render to fit
+    // quick approach: re-run standard parse display if possible
+    // (no-op if no grammar present)
+    // optionally you can re-render current tree state — omitted for simplicity
+  });
+  </script>
+</body>
+</html>
